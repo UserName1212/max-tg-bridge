@@ -1,7 +1,6 @@
 import html
 import io
 import logging
-from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject
@@ -18,7 +17,7 @@ from aiogram.types import (
 
 from .bot_manager import BotManager
 from .db import Database
-from .max_bridge import MaxBridge
+from .max_bridge import BridgeManager
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +42,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 
 def build_router(
-    bot: Bot, db: Database, bridge: MaxBridge, bot_manager: BotManager, data_dir: Path
+    bot: Bot, db: Database, bridge_manager: BridgeManager, bot_manager: BotManager
 ) -> Router:
     router = Router()
     awaiting_phone: set[int] = set()
@@ -56,22 +55,23 @@ def build_router(
         owner_id = await db.get_int_setting("owner_id")
         return owner_id == user_id
 
-    async def is_owner(user_id: int | None) -> bool:
+    async def is_allowed(user_id: int | None) -> bool:
         if user_id is None:
             return False
         return await db.is_user_allowed(user_id)
 
-    async def _do_write(msg: TgMessage, phone: str) -> None:
-        if not bridge.is_connected:
+    async def _do_write(msg: TgMessage, user_id: int, phone: str) -> None:
+        sess = bridge_manager.get_session(user_id)
+        if not sess.is_connected:
             await msg.answer(
-                "🔴 MAX не подключён. Сначала войдите через <code>/login +7...</code>",
+                "🔴 Ваш аккаунт MAX не подключён. Сначала войдите через <code>/login +7...</code>",
                 parse_mode="HTML",
                 reply_markup=main_menu_keyboard(),
             )
             return
 
         try:
-            _chat_id, name, topic_id = await bridge.start_dialog_by_phone(phone)
+            _chat_id, name, topic_id = await sess.start_dialog_by_phone(phone)
             if topic_id is not None:
                 await msg.answer(
                     f"✅ Найден контакт <b>{html.escape(name)}</b>. Создана/открыта тема в вашей группе.",
@@ -94,12 +94,16 @@ def build_router(
                 reply_markup=main_menu_keyboard(),
             )
 
-    async def _send_chats(target_msg: TgMessage) -> None:
-        if not bridge.is_connected:
-            await target_msg.answer("🔴 MAX не подключён. Сначала выполните <code>/login +7...</code>", parse_mode="HTML")
+    async def _send_chats(target_msg: TgMessage, user_id: int) -> None:
+        sess = bridge_manager.get_session(user_id)
+        if not sess.is_connected:
+            await target_msg.answer(
+                "🔴 Ваш MAX-аккаунт не подключён. Выполните <code>/login +7...</code>",
+                parse_mode="HTML",
+            )
             return
 
-        chats = await bridge.list_chats(limit=20)
+        chats = await sess.list_chats(limit=20)
         if not chats:
             await target_msg.answer(
                 "Чаты не найдены. Нажмите <b>✉️ Новый чат</b>, чтобы написать кому-то по номеру телефона.",
@@ -107,7 +111,7 @@ def build_router(
             )
             return
 
-        active_id = await db.get_int_setting("active_max_chat_id")
+        active_id = await db.get_user_int(user_id, "active_max_chat_id")
         buttons = [
             [
                 InlineKeyboardButton(
@@ -131,30 +135,32 @@ def build_router(
         if owner_id is None:
             await db.set_setting("owner_id", str(msg.from_user.id))
             owner_id = msg.from_user.id
-        elif not await is_owner(msg.from_user.id):
+        elif not await is_allowed(msg.from_user.id):
             await msg.answer("⛔ Доступ запрещён. Попросите администратора открыть вам доступ.")
             return
 
         awaiting_phone.discard(msg.from_user.id)
-        status = "🟢 Подключён" if bridge.is_connected else "🔴 Не подключён"
+        sess = bridge_manager.get_session(msg.from_user.id)
+        status = "🟢 Подключён" if sess.is_connected else "🔴 Не подключён"
         await msg.answer(
             "👋 <b>MAX ↔ Telegram мост</b>\n\n"
-            f"Статус MAX: {status}\n"
+            f"Статус вашего MAX: {status}\n"
             f"Ваш Telegram ID: <code>{msg.from_user.id}</code>\n\n"
             "Используйте кнопки внизу или команды:\n"
-            "• <code>/login +79991234567</code> — вход в аккаунт MAX\n"
+            "• <code>/login +79991234567</code> — вход в <b>свой</b> аккаунт MAX\n"
             "• <code>/write +79991234567</code> (или <code>/newchat</code>) — написать по номеру\n"
-            "• <code>/chats</code> — список чатов MAX\n"
+            "• <code>/chats</code> — список ваших чатов MAX\n"
             "• <code>/history</code> — последние 10 сообщений активного чата\n"
+            "• <code>/bots</code> — прикрепить отдельного бота к чату\n"
             "• <code>/bind</code> — привязать группу с темами\n\n"
-            "💡 Поддерживаются текст, фото, видео, голосовые, кружочки, стикеры, ответы (Reply), редактирование и реакции.",
+            "💡 У каждого пользователя свой изолированный аккаунт MAX. Поддерживаются медиа, кружочки, стикеры, ответы, правки и реакции.",
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
 
     @router.message(Command("login"))
     async def cmd_login(msg: TgMessage, command: CommandObject) -> None:
-        if not await is_admin(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         phone = (command.args or "").strip()
         if not phone or not phone.startswith("+"):
@@ -166,35 +172,37 @@ def build_router(
             return
 
         await msg.answer(f"⏳ Подключаюсь к MAX для номера <code>{html.escape(phone)}</code>...", parse_mode="HTML")
-        await bridge.start_client(phone)
+        await bridge_manager.get_session(msg.from_user.id).start_client(phone)
 
     @router.message(Command("logout"))
     async def cmd_logout(msg: TgMessage) -> None:
-        if not await is_admin(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        await bridge.stop()
-        await db.set_setting("max_phone", None)
-        for p in data_dir.glob("session.db*"):
-            p.unlink(missing_ok=True)
-        await msg.answer("🚪 Сессия MAX удалена.", reply_markup=main_menu_keyboard())
+        sess = bridge_manager.get_session(msg.from_user.id)
+        await sess.stop()
+        await db.set_user_setting(msg.from_user.id, "max_phone", None)
+        sess.clear_session_files()
+        await msg.answer("🚪 Ваша сессия MAX удалена.", reply_markup=main_menu_keyboard())
 
     @router.message(Command("status"))
     @router.message(F.text == BTN_STATUS)
     async def cmd_status(msg: TgMessage) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        status = "🟢 Подключён" if bridge.is_connected else "🔴 Не подключён"
-        phone = await db.get_setting("max_phone") or "не задан"
-        forum_id = await db.get_int_setting("forum_chat_id")
-        active_id = await db.get_int_setting("active_max_chat_id")
+        uid = msg.from_user.id
+        sess = bridge_manager.get_session(uid)
+        status = "🟢 Подключён" if sess.is_connected else "🔴 Не подключён"
+        phone = await db.get_user_setting(uid, "max_phone") or "не задан"
+        forum_id = await db.get_user_int(uid, "forum_chat_id")
+        active_id = await db.get_user_int(uid, "active_max_chat_id")
         active_title = (
-            await bridge.get_chat_title(active_id)
-            if (active_id and bridge.is_connected)
+            await sess.get_chat_title(active_id)
+            if (active_id and sess.is_connected)
             else str(active_id or "не выбран")
         )
 
         await msg.answer(
-            f"<b>Статус моста</b>\n"
+            f"<b>Статус вашего моста</b>\n"
             f"• MAX: {status}\n"
             f"• Телефон: <code>{html.escape(phone)}</code>\n"
             f"• Режим тем (группа): <code>{forum_id or 'выкл (личка)'}</code>\n"
@@ -206,29 +214,31 @@ def build_router(
     @router.message(Command("chats"))
     @router.message(F.text == BTN_CHATS)
     async def cmd_chats(msg: TgMessage) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        await _send_chats(msg)
+        await _send_chats(msg, msg.from_user.id)
 
     @router.message(Command("history"))
     @router.message(F.text == BTN_HISTORY)
     async def cmd_history(msg: TgMessage) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        if not bridge.is_connected:
-            await msg.answer("🔴 MAX не подключён.")
+        uid = msg.from_user.id
+        sess = bridge_manager.get_session(uid)
+        if not sess.is_connected:
+            await msg.answer("🔴 Ваш MAX-аккаунт не подключён. Выполните <code>/login +7...</code>", parse_mode="HTML")
             return
         max_chat_id = None
         if msg.message_thread_id:
-            max_chat_id = await db.get_max_chat_by_topic(msg.message_thread_id)
+            max_chat_id = await db.get_max_chat_by_topic(uid, msg.message_thread_id)
         if max_chat_id is None:
-            max_chat_id = await db.get_int_setting("active_max_chat_id")
+            max_chat_id = await db.get_user_int(uid, "active_max_chat_id")
         if max_chat_id is None:
             await msg.answer("Сначала выберите чат через <b>💬 Чаты</b>.", parse_mode="HTML")
             return
 
-        title = await bridge.get_chat_title(max_chat_id)
-        lines = await bridge.fetch_chat_history(max_chat_id, limit=10)
+        title = await sess.get_chat_title(max_chat_id)
+        lines = await sess.fetch_chat_history(max_chat_id, limit=10)
         if not lines:
             await msg.answer(f"В чате <b>{html.escape(title)}</b> пока нет сообщений.", parse_mode="HTML")
             return
@@ -240,7 +250,7 @@ def build_router(
     @router.message(Command("write"))
     @router.message(Command("newchat"))
     async def cmd_write(msg: TgMessage, command: CommandObject) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         phone = (command.args or "").strip()
         if not phone:
@@ -254,11 +264,11 @@ def build_router(
                 ),
             )
             return
-        await _do_write(msg, phone)
+        await _do_write(msg, msg.from_user.id, phone)
 
     @router.message(F.text == BTN_NEW_CHAT)
     async def btn_new_chat(msg: TgMessage) -> None:
-        if not msg.from_user or not await is_owner(msg.from_user.id):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         awaiting_phone.add(msg.from_user.id)
         await msg.answer(
@@ -272,13 +282,14 @@ def build_router(
 
     @router.message(F.text == BTN_CANCEL)
     async def btn_cancel(msg: TgMessage) -> None:
-        if not msg.from_user or not await is_owner(msg.from_user.id):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         awaiting_phone.discard(msg.from_user.id)
         awaiting_bot_token.pop(msg.from_user.id, None)
         awaiting_access_add.discard(msg.from_user.id)
         await msg.answer("Отменено.", reply_markup=main_menu_keyboard())
 
+    # --- Admin-only access management ---
     async def _send_access_menu(target_msg: TgMessage) -> None:
         users = await db.list_allowed_users()
         buttons = [
@@ -287,10 +298,10 @@ def build_router(
         ]
         buttons.append([InlineKeyboardButton(text="➕ Добавить пользователя (Контакт / ID)", callback_data="acc_add")])
         text = (
-            "👥 <b>Доступ к основному боту</b>\n\n"
+            "👥 <b>Доступ к боту (мультиаккаунт)</b>\n\n"
             f"Допущено пользователей: <b>{len(users)}</b>\n"
-            "• Чтобы выдать доступ, нажмите кнопку ниже (или просто отправьте сюда <b>Контакт</b> пользователя).\n"
-            "• Нажмите на пользователя в списке, чтобы забрать доступ."
+            "• У каждого пользователя будет <b>свой</b> аккаунт MAX (через <code>/login</code>), свой список чатов и свои боты.\n"
+            "• Чтобы выдать доступ, нажмите кнопку ниже или просто отправьте сюда <b>Контакт</b> пользователя."
         )
         await target_msg.answer(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
@@ -323,7 +334,8 @@ def build_router(
             return
         uid = int(arg)
         await db.remove_allowed_user(uid)
-        await msg.answer(f"🚫 Доступ закрыт для ID <code>{uid}</code>.", parse_mode="HTML")
+        await bridge_manager.stop_user(uid)
+        await msg.answer(f"🚫 Доступ закрыт и сессия остановлена для ID <code>{uid}</code>.", parse_mode="HTML")
 
     @router.callback_query(F.data == "acc_add")
     async def cb_acc_add(cb: CallbackQuery) -> None:
@@ -350,26 +362,29 @@ def build_router(
             return
         uid = int(cb.data.split(":", 1)[1])
         await db.remove_allowed_user(uid)
+        await bridge_manager.stop_user(uid)
         await cb.answer("Доступ закрыт")
         if cb.message:
             await cb.message.edit_text(f"🚫 Доступ закрыт для ID <code>{uid}</code>.", parse_mode="HTML")
 
-    async def _send_bots_menu(target_msg: TgMessage) -> None:
-        chats = await bridge.list_chats(limit=20)
+    # --- Per-chat dedicated bots (per user) ---
+    async def _send_bots_menu(target_msg: TgMessage, user_id: int) -> None:
+        sess = bridge_manager.get_session(user_id)
+        chats = await sess.list_chats(limit=20)
         if not chats:
             await target_msg.answer(
-                "Чаты не найдены. Сначала откройте диалог через <b>✉️ Новый чат</b>.",
+                "Чаты не найдены. Сначала войдите в MAX (<code>/login</code>) и откройте диалог через <b>✉️ Новый чат</b>.",
                 parse_mode="HTML",
             )
             return
-        attached = {b["max_chat_id"]: b for b in await db.list_chat_bots()}
+        attached = {b["max_chat_id"]: b for b in await db.list_chat_bots(tg_user_id=user_id)}
         buttons = []
         for cid, title in chats:
             info = attached.get(cid)
             label = f"🤖 {title[:26]} (@{info['bot_username']})" if info else f"➕ {title[:36]}"
             buttons.append([InlineKeyboardButton(text=label, callback_data=f"bot_chat:{cid}")])
         await target_msg.answer(
-            "<b>Отдельные боты для чатов MAX</b>\n"
+            "<b>Отдельные боты для ваших чатов MAX</b>\n"
             "Выберите чат, чтобы прикрепить к нему отдельного Telegram-бота (или отвязать существующего):",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
@@ -378,19 +393,20 @@ def build_router(
     @router.message(Command("bots"))
     @router.message(F.text == BTN_BOTS)
     async def cmd_bots(msg: TgMessage) -> None:
-        if not await is_admin(msg.from_user.id if msg.from_user else None):
-            await msg.answer("⛔ Управление отдельными ботами доступно только администратору.")
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        await _send_bots_menu(msg)
+        await _send_bots_menu(msg, msg.from_user.id)
 
     @router.callback_query(F.data.startswith("bot_chat:"))
     async def cb_bot_chat(cb: CallbackQuery) -> None:
-        if not await is_owner(cb.from_user.id):
+        uid = cb.from_user.id
+        if not await is_allowed(uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         cid = int(cb.data.split(":", 1)[1])
-        title = await bridge.get_chat_title(cid) if bridge.is_connected else f"Chat {cid}"
-        info = await db.get_chat_bot(cid)
+        sess = bridge_manager.get_session(uid)
+        title = await sess.get_chat_title(cid) if sess.is_connected else f"Chat {cid}"
+        info = await db.get_chat_bot(uid, cid)
         await cb.answer()
 
         if info:
@@ -402,16 +418,15 @@ def build_router(
             if cb.message:
                 await cb.message.edit_text(
                     f"🤖 К чату <b>{html.escape(title)}</b> привязан бот @{html.escape(info['bot_username'])}.\n"
-                    f"Доступ разрешён только пользователю <code>{info['owner_tg_id']}</code>.",
+                    f"Доступ разрешён только вам (ID <code>{uid}</code>).",
                     parse_mode="HTML",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
                 )
         else:
-            awaiting_bot_token[cb.from_user.id] = cid
+            awaiting_bot_token[uid] = cid
             if cb.message:
                 await cb.message.answer(
-                    f"🔑 Отправьте токен Telegram-бота (из @BotFather), которого нужно закрепить за чатом <b>{html.escape(title)}</b>:\n\n"
-                    "После привязки все уведомления из этого чата будут приходить только в нового бота, а писать ему сможете только вы.",
+                    f"🔑 Отправьте токен Telegram-бота (из @BotFather), которого нужно закрепить за чатом <b>{html.escape(title)}</b>:",
                     parse_mode="HTML",
                     reply_markup=ReplyKeyboardMarkup(
                         keyboard=[[KeyboardButton(text=BTN_CANCEL)]],
@@ -421,12 +436,14 @@ def build_router(
 
     @router.callback_query(F.data.startswith("bot_set:"))
     async def cb_bot_set(cb: CallbackQuery) -> None:
-        if not await is_owner(cb.from_user.id):
+        uid = cb.from_user.id
+        if not await is_allowed(uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         cid = int(cb.data.split(":", 1)[1])
-        title = await bridge.get_chat_title(cid) if bridge.is_connected else f"Chat {cid}"
-        awaiting_bot_token[cb.from_user.id] = cid
+        sess = bridge_manager.get_session(uid)
+        title = await sess.get_chat_title(cid) if sess.is_connected else f"Chat {cid}"
+        awaiting_bot_token[uid] = cid
         await cb.answer()
         if cb.message:
             await cb.message.answer(
@@ -440,11 +457,12 @@ def build_router(
 
     @router.callback_query(F.data.startswith("bot_del:"))
     async def cb_bot_del(cb: CallbackQuery) -> None:
-        if not await is_owner(cb.from_user.id):
+        uid = cb.from_user.id
+        if not await is_allowed(uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         cid = int(cb.data.split(":", 1)[1])
-        await bot_manager.detach_bot(cid, remove_from_db=True)
+        await bot_manager.detach_bot(uid, cid, remove_from_db=True)
         await cb.answer("Бот отвязан")
         if cb.message:
             await cb.message.edit_text(
@@ -453,46 +471,50 @@ def build_router(
 
     @router.message(F.text == BTN_SETTINGS)
     async def btn_settings(msg: TgMessage) -> None:
-        if not msg.from_user or not await is_owner(msg.from_user.id):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        forum_id = await db.get_int_setting("forum_chat_id")
+        uid = msg.from_user.id
+        forum_id = await db.get_user_int(uid, "forum_chat_id")
         buttons = [
             [InlineKeyboardButton(text="🔄 Обновить список чатов", callback_data="act:chats")],
         ]
-        if await is_admin(msg.from_user.id):
+        if await is_admin(uid):
             buttons.append([InlineKeyboardButton(text="👥 Доступ к боту", callback_data="act:access")])
-            if forum_id:
-                buttons.append([InlineKeyboardButton(text="🔓 Отвязать группу с темами", callback_data="act:unbind")])
-            buttons.append([InlineKeyboardButton(text="🚪 Выйти из аккаунта MAX", callback_data="act:logout")])
+        if forum_id:
+            buttons.append([InlineKeyboardButton(text="🔓 Отвязать группу с темами", callback_data="act:unbind")])
+        buttons.append([InlineKeyboardButton(text="🚪 Выйти из своего аккаунта MAX", callback_data="act:logout")])
 
         await msg.answer(
-            "<b>Настройки моста</b>\n"
-            "Для включения режима «одна тема = один чат» добавьте бота админом в группу с темами и отправьте там <code>/bind</code>.",
+            "<b>Настройки вашего моста</b>\n"
+            "Для включения режима «одна тема = один чат» добавьте бота админом в свою группу с темами и отправьте там <code>/bind</code>.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
 
     @router.callback_query(F.data.startswith("sel_chat:"))
     async def cb_select_chat(cb: CallbackQuery) -> None:
-        if not await is_owner(cb.from_user.id):
+        uid = cb.from_user.id
+        if not await is_allowed(uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         cid = int(cb.data.split(":", 1)[1])
-        await db.set_setting("active_max_chat_id", str(cid))
-        title = await bridge.get_chat_title(cid) if bridge.is_connected else str(cid)
+        await db.set_user_setting(uid, "active_max_chat_id", str(cid))
+        sess = bridge_manager.get_session(uid)
+        title = await sess.get_chat_title(cid) if sess.is_connected else str(cid)
         await cb.answer(f"Выбран: {title}")
         if cb.message:
             await cb.message.edit_text(f"✅ Активный чат MAX: <b>{html.escape(title)}</b>", parse_mode="HTML")
 
     @router.callback_query(F.data.startswith("act:"))
     async def cb_action(cb: CallbackQuery) -> None:
-        if not await is_owner(cb.from_user.id):
+        uid = cb.from_user.id
+        if not await is_allowed(uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         action = cb.data.split(":", 1)[1]
         await cb.answer()
         if action == "new_chat" and cb.message:
-            awaiting_phone.add(cb.from_user.id)
+            awaiting_phone.add(uid)
             await cb.message.answer(
                 "📱 Введите номер телефона контакта в MAX (например, <code>+79526583682</code>):",
                 parse_mode="HTML",
@@ -502,25 +524,25 @@ def build_router(
                 ),
             )
         elif action == "chats" and cb.message:
-            await _send_chats(cb.message)
+            await _send_chats(cb.message, uid)
         elif action == "access" and cb.message:
-            if await is_admin(cb.from_user.id):
+            if await is_admin(uid):
                 await _send_access_menu(cb.message)
         elif action == "bots" and cb.message:
-            await _send_bots_menu(cb.message)
+            await _send_bots_menu(cb.message, uid)
         elif action == "unbind" and cb.message:
-            await db.set_setting("forum_chat_id", None)
+            await db.set_user_setting(uid, "forum_chat_id", None)
             await cb.message.answer("✅ Режим группы отключён.", reply_markup=main_menu_keyboard())
         elif action == "logout" and cb.message:
-            await bridge.stop()
-            await db.set_setting("max_phone", None)
-            for p in data_dir.glob("session.db*"):
-                p.unlink(missing_ok=True)
-            await cb.message.answer("🚪 Сессия MAX удалена.", reply_markup=main_menu_keyboard())
+            sess = bridge_manager.get_session(uid)
+            await sess.stop()
+            await db.set_user_setting(uid, "max_phone", None)
+            sess.clear_session_files()
+            await cb.message.answer("🚪 Ваша сессия MAX удалена.", reply_markup=main_menu_keyboard())
 
     @router.message(Command("bind"))
     async def cmd_bind(msg: TgMessage) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         if msg.chat.type not in ("group", "supergroup") or not getattr(msg.chat, "is_forum", False):
             await msg.answer(
@@ -528,14 +550,14 @@ def build_router(
                 parse_mode="HTML",
             )
             return
-        await db.set_setting("forum_chat_id", str(msg.chat.id))
-        await msg.answer("✅ Группа привязана! Теперь для каждого чата из MAX здесь будет создаваться отдельная тема.")
+        await db.set_user_setting(msg.from_user.id, "forum_chat_id", str(msg.chat.id))
+        await msg.answer("✅ Группа привязана! Теперь для каждого вашего чата из MAX здесь будет создаваться отдельная тема.")
 
     @router.message(Command("unbind"))
     async def cmd_unbind(msg: TgMessage) -> None:
-        if not await is_owner(msg.from_user.id if msg.from_user else None):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
-        await db.set_setting("forum_chat_id", None)
+        await db.set_user_setting(msg.from_user.id, "forum_chat_id", None)
         await msg.answer("✅ Режим группы отключён. Сообщения снова будут приходить в личку с ботом.")
 
     async def _download_tg_file(file_id: str) -> bytes:
@@ -546,7 +568,7 @@ def build_router(
 
     @router.edited_message()
     async def on_tg_edited(msg: TgMessage) -> None:
-        if not msg.from_user or not await is_owner(msg.from_user.id):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
         new_text = msg.text or msg.caption
         if not new_text:
@@ -554,87 +576,89 @@ def build_router(
         mapped = await db.find_max_by_tg_msg(msg.chat.id, msg.message_id)
         if not mapped:
             return
-        max_chat_id, max_msg_id_str = mapped
+        sess = bridge_manager.get_session(msg.from_user.id)
         try:
-            await bridge.edit_in_max(max_chat_id, int(max_msg_id_str), new_text)
+            await sess.edit_in_max(mapped[0], int(mapped[1]), new_text)
         except Exception as exc:
             logger.debug("Failed to edit message in MAX: %s", exc)
 
     @router.message_reaction()
     async def on_tg_reaction(event: MessageReactionUpdated) -> None:
-        if not event.user or not await is_owner(event.user.id):
+        if not event.user or not await is_allowed(event.user.id):
             return
         mapped = await db.find_max_by_tg_msg(event.chat.id, event.message_id)
         if not mapped:
             return
-        max_chat_id, max_msg_id_str = mapped
+        sess = bridge_manager.get_session(event.user.id)
         for r in event.new_reaction:
             if isinstance(r, ReactionTypeEmoji):
                 try:
-                    await bridge.send_reaction_to_max(max_chat_id, int(max_msg_id_str), r.emoji)
+                    await sess.send_reaction_to_max(mapped[0], int(mapped[1]), r.emoji)
                 except Exception as exc:
                     logger.debug("Failed to send reaction to MAX: %s", exc)
                 break
 
     @router.message()
     async def on_tg_message(msg: TgMessage) -> None:
-        if not msg.from_user or not await is_owner(msg.from_user.id):
+        if not msg.from_user or not await is_allowed(msg.from_user.id):
             return
 
+        uid = msg.from_user.id
+
         # 0. Admin sending a Telegram Contact grants access immediately
-        if msg.contact and await is_admin(msg.from_user.id):
-            awaiting_access_add.discard(msg.from_user.id)
-            uid = msg.contact.user_id
-            if not uid:
+        if msg.contact and await is_admin(uid):
+            awaiting_access_add.discard(uid)
+            target_uid = msg.contact.user_id
+            if not target_uid:
                 await msg.answer(
                     "⚠️ У этого контакта нет привязанного Telegram ID. Пришлите числовой Telegram ID пользователя.",
                     reply_markup=main_menu_keyboard(),
                 )
                 return
-            label = " ".join(p for p in [msg.contact.first_name, msg.contact.last_name] if p) or f"User {uid}"
-            await db.add_allowed_user(uid, label)
+            label = " ".join(p for p in [msg.contact.first_name, msg.contact.last_name] if p) or f"User {target_uid}"
+            await db.add_allowed_user(target_uid, label)
             await msg.answer(
-                f"✅ Доступ к основному боту открыт для <b>{html.escape(label)}</b> (ID <code>{uid}</code>).\n"
-                "Теперь этот пользователь может написать /start боту и общаться через него.",
+                f"✅ Доступ к боту открыт для <b>{html.escape(label)}</b> (ID <code>{target_uid}</code>).\n"
+                "Теперь он может нажать /start и подключить <b>свой</b> аккаунт MAX через <code>/login</code>.",
                 parse_mode="HTML",
                 reply_markup=main_menu_keyboard(),
             )
             return
 
         # 0b. Admin entering numeric Telegram ID to grant access
-        if msg.from_user.id in awaiting_access_add and msg.text:
-            awaiting_access_add.discard(msg.from_user.id)
+        if uid in awaiting_access_add and msg.text:
+            awaiting_access_add.discard(uid)
             raw_id = msg.text.strip()
             if not raw_id.lstrip("-").isdigit():
-                await msg.answer(
-                    "❌ Ожидался числовой Telegram ID или контакт.",
-                    reply_markup=main_menu_keyboard(),
-                )
+                await msg.answer("❌ Ожидался числовой Telegram ID или контакт.", reply_markup=main_menu_keyboard())
                 return
-            uid = int(raw_id)
-            await db.add_allowed_user(uid, f"User {uid}")
+            target_uid = int(raw_id)
+            await db.add_allowed_user(target_uid, f"User {target_uid}")
             await msg.answer(
-                f"✅ Доступ к основному боту открыт для ID <code>{uid}</code>.",
+                f"✅ Доступ к боту открыт для ID <code>{target_uid}</code>.\n"
+                "Теперь он может нажать /start и подключить <b>свой</b> аккаунт MAX через <code>/login</code>.",
                 parse_mode="HTML",
                 reply_markup=main_menu_keyboard(),
             )
             return
 
-        # 1. Check if MAX auth is waiting for SMS code or 2FA password
-        if bridge.awaiting_input_kind and msg.text:
-            if bridge.provide_input(msg.text):
+        sess = bridge_manager.get_session(uid)
+
+        # 1. Check if this user's MAX auth is waiting for SMS code or 2FA password
+        if sess.awaiting_input_kind and msg.text:
+            if sess.provide_input(msg.text):
                 await msg.answer("✅ Принято, проверяю...")
                 return
 
         # 2. Check if waiting for phone number after pressing "✉️ Новый чат"
-        if msg.from_user.id in awaiting_phone and msg.text:
-            awaiting_phone.discard(msg.from_user.id)
-            await _do_write(msg, msg.text.strip())
+        if uid in awaiting_phone and msg.text:
+            awaiting_phone.discard(uid)
+            await _do_write(msg, uid, msg.text.strip())
             return
 
         # 2b. Check if waiting for dedicated bot token
-        if msg.from_user.id in awaiting_bot_token and msg.text:
-            target_max_chat_id = awaiting_bot_token.pop(msg.from_user.id)
+        if uid in awaiting_bot_token and msg.text:
+            target_max_chat_id = awaiting_bot_token.pop(uid)
             token = msg.text.strip()
             try:
                 await msg.delete()
@@ -642,20 +666,16 @@ def build_router(
                 pass
             try:
                 username = await bot_manager.attach_bot(
+                    tg_user_id=uid,
                     max_chat_id=target_max_chat_id,
                     bot_token=token,
-                    owner_tg_id=msg.from_user.id,
                     save_to_db=True,
                 )
-                title = (
-                    await bridge.get_chat_title(target_max_chat_id)
-                    if bridge.is_connected
-                    else f"Chat {target_max_chat_id}"
-                )
+                title = await sess.get_chat_title(target_max_chat_id) if sess.is_connected else f"Chat {target_max_chat_id}"
                 await msg.answer(
-                    f"✅ Бот @{html.escape(username)} закреплён за чатом <b>{html.escape(title)}</b>!\n\n"
-                    f"• Все сообщения из этого чата теперь будут приходить <b>только</b> в @{html.escape(username)}.\n"
-                    f"• Писать и получать сообщения в @{html.escape(username)} можете только вы (ID <code>{msg.from_user.id}</code>).\n\n"
+                    f"✅ Бот @{html.escape(username)} закреплён за вашим чатом <b>{html.escape(title)}</b>!\n\n"
+                    f"• Все сообщения из этого чата будут приходить <b>только</b> в @{html.escape(username)}.\n"
+                    f"• Доступ к @{html.escape(username)} есть только у вас (ID <code>{uid}</code>).\n\n"
                     f"Откройте @{html.escape(username)} и нажмите /start.",
                     parse_mode="HTML",
                     reply_markup=main_menu_keyboard(),
@@ -677,8 +697,11 @@ def build_router(
             )
             return
 
-        if not bridge.is_connected:
-            await msg.answer("🔴 MAX не подключён. Выполните <code>/login +7...</code>", parse_mode="HTML")
+        if not sess.is_connected:
+            await msg.answer(
+                "🔴 Ваш аккаунт MAX не подключён. Выполните <code>/login +7...</code>",
+                parse_mode="HTML",
+            )
             return
 
         # 4. Determine target MAX chat and optional reply_to
@@ -695,10 +718,10 @@ def build_router(
                     reply_to_max = None
 
         if max_chat_id is None and msg.message_thread_id:
-            max_chat_id = await db.get_max_chat_by_topic(msg.message_thread_id)
+            max_chat_id = await db.get_max_chat_by_topic(uid, msg.message_thread_id)
 
         if max_chat_id is None:
-            max_chat_id = await db.get_int_setting("active_max_chat_id")
+            max_chat_id = await db.get_user_int(uid, "active_max_chat_id")
 
         if max_chat_id is None:
             await msg.answer(
@@ -709,7 +732,7 @@ def build_router(
             )
             return
 
-        # 5. Extract text & media (including video notes and stickers)
+        # 5. Extract text & media
         text = msg.text or msg.caption
         photo_bytes = None
         video_bytes = None
@@ -738,7 +761,7 @@ def build_router(
                 raw = await _download_tg_file(msg.document.file_id)
                 file_bytes = (raw, msg.document.file_name or "file")
 
-            sent = await bridge.send_to_max(
+            sent = await sess.send_to_max(
                 max_chat_id=max_chat_id,
                 text=text,
                 reply_to=reply_to_max,
@@ -753,6 +776,7 @@ def build_router(
                 tg_msg_id=msg.message_id,
                 max_chat_id=max_chat_id,
                 max_msg_id=sent.id,
+                tg_user_id=uid,
             )
         except Exception as exc:
             err_str = str(exc)

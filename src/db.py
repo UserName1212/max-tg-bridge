@@ -3,7 +3,7 @@ import aiosqlite
 
 
 class Database:
-    """SQLite storage for bridge settings, known chats, dedicated bots, forum topics, and message mappings."""
+    """Multi-tenant SQLite storage for MAX ↔ Telegram bridge."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -18,55 +18,165 @@ class Database:
                 value TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS known_chats (
-                max_chat_id INTEGER PRIMARY KEY,
-                title TEXT NOT NULL,
-                last_incoming_msg_id TEXT,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS chat_bots (
-                max_chat_id INTEGER PRIMARY KEY,
-                bot_token TEXT NOT NULL,
-                bot_username TEXT NOT NULL,
-                owner_tg_id INTEGER NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
             CREATE TABLE IF NOT EXISTS allowed_users (
                 user_id INTEGER PRIMARY KEY,
                 label TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
-            CREATE TABLE IF NOT EXISTS chat_topics (
-                max_chat_id INTEGER PRIMARY KEY,
-                tg_topic_id INTEGER NOT NULL,
-                title TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS user_settings (
+                tg_user_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (tg_user_id, key)
             );
-
-            CREATE TABLE IF NOT EXISTS message_map (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                bot_id INTEGER NOT NULL DEFAULT 0,
-                tg_chat_id INTEGER NOT NULL,
-                tg_msg_id INTEGER NOT NULL,
-                max_chat_id INTEGER NOT NULL,
-                max_msg_id TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_msg_map_tg
-                ON message_map (bot_id, tg_chat_id, tg_msg_id);
-            CREATE INDEX IF NOT EXISTS idx_msg_map_max
-                ON message_map (max_chat_id, max_msg_id);
             """
         )
-        # Migration: ensure bot_id column exists in older message_map tables
-        async with self._conn.execute("PRAGMA table_info(message_map)") as cur:
-            cols = {row[1] for row in await cur.fetchall()}
-        if "bot_id" not in cols:
-            await self._conn.execute("ALTER TABLE message_map ADD COLUMN bot_id INTEGER NOT NULL DEFAULT 0")
+
+        # Check if legacy tables need migration to multi-tenant (tg_user_id)
+        owner_id = await self.get_int_setting("owner_id") or 0
+
+        await self._migrate_known_chats(owner_id)
+        await self._migrate_chat_bots(owner_id)
+        await self._migrate_chat_topics(owner_id)
+        await self._migrate_message_map(owner_id)
+
+        # Migrate legacy global settings (max_phone, forum_chat_id, active_max_chat_id) into user_settings
+        if owner_id:
+            for k in ("max_phone", "forum_chat_id", "active_max_chat_id"):
+                val = await self.get_setting(k)
+                if val is not None and await self.get_user_setting(owner_id, k) is None:
+                    await self.set_user_setting(owner_id, k, val)
+
         await self._conn.commit()
+
+    async def _table_cols(self, table: str) -> set[str]:
+        async with self.conn.execute(f"PRAGMA table_info({table})") as cur:
+            return {row[1] for row in await cur.fetchall()}
+
+    async def _migrate_known_chats(self, owner_id: int) -> None:
+        cols = await self._table_cols("known_chats")
+        if not cols:
+            await self.conn.execute(
+                """
+                CREATE TABLE known_chats (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    last_incoming_msg_id TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                )
+                """
+            )
+        elif "tg_user_id" not in cols:
+            await self.conn.executescript(
+                f"""
+                ALTER TABLE known_chats RENAME TO known_chats_old;
+                CREATE TABLE known_chats (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    last_incoming_msg_id TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                );
+                INSERT INTO known_chats (tg_user_id, max_chat_id, title, last_incoming_msg_id, updated_at)
+                SELECT {owner_id}, max_chat_id, title, last_incoming_msg_id, updated_at FROM known_chats_old;
+                DROP TABLE known_chats_old;
+                """
+            )
+
+    async def _migrate_chat_bots(self, owner_id: int) -> None:
+        cols = await self._table_cols("chat_bots")
+        if not cols:
+            await self.conn.execute(
+                """
+                CREATE TABLE chat_bots (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    bot_token TEXT NOT NULL,
+                    bot_username TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                )
+                """
+            )
+        elif "tg_user_id" not in cols:
+            await self.conn.executescript(
+                f"""
+                ALTER TABLE chat_bots RENAME TO chat_bots_old;
+                CREATE TABLE chat_bots (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    bot_token TEXT NOT NULL,
+                    bot_username TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                );
+                INSERT INTO chat_bots (tg_user_id, max_chat_id, bot_token, bot_username, created_at)
+                SELECT COALESCE(owner_tg_id, {owner_id}), max_chat_id, bot_token, bot_username, created_at FROM chat_bots_old;
+                DROP TABLE chat_bots_old;
+                """
+            )
+
+    async def _migrate_chat_topics(self, owner_id: int) -> None:
+        cols = await self._table_cols("chat_topics")
+        if not cols:
+            await self.conn.execute(
+                """
+                CREATE TABLE chat_topics (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    tg_topic_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                )
+                """
+            )
+        elif "tg_user_id" not in cols:
+            await self.conn.executescript(
+                f"""
+                ALTER TABLE chat_topics RENAME TO chat_topics_old;
+                CREATE TABLE chat_topics (
+                    tg_user_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    tg_topic_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    PRIMARY KEY (tg_user_id, max_chat_id)
+                );
+                INSERT INTO chat_topics (tg_user_id, max_chat_id, tg_topic_id, title)
+                SELECT {owner_id}, max_chat_id, tg_topic_id, title FROM chat_topics_old;
+                DROP TABLE chat_topics_old;
+                """
+            )
+
+    async def _migrate_message_map(self, owner_id: int) -> None:
+        cols = await self._table_cols("message_map")
+        if not cols:
+            await self.conn.executescript(
+                """
+                CREATE TABLE message_map (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER NOT NULL DEFAULT 0,
+                    bot_id INTEGER NOT NULL DEFAULT 0,
+                    tg_chat_id INTEGER NOT NULL,
+                    tg_msg_id INTEGER NOT NULL,
+                    max_chat_id INTEGER NOT NULL,
+                    max_msg_id TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX idx_msg_map_tg ON message_map (bot_id, tg_chat_id, tg_msg_id);
+                CREATE INDEX idx_msg_map_max ON message_map (tg_user_id, max_chat_id, max_msg_id);
+                """
+            )
+        elif "tg_user_id" not in cols:
+            await self.conn.execute(
+                f"ALTER TABLE message_map ADD COLUMN tg_user_id INTEGER NOT NULL DEFAULT {owner_id}"
+            )
+            await self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_msg_map_user_max ON message_map (tg_user_id, max_chat_id, max_msg_id)"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -79,6 +189,7 @@ class Database:
             raise RuntimeError("Database not initialized")
         return self._conn
 
+    # --- Global settings (owner_id) ---
     async def get_setting(self, key: str) -> str | None:
         async with self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
             row = await cur.fetchone()
@@ -99,101 +210,38 @@ class Database:
         val = await self.get_setting(key)
         return int(val) if val is not None else None
 
-    async def upsert_known_chat(
-        self, max_chat_id: int, title: str, last_incoming_msg_id: int | str | None = None
-    ) -> None:
-        if last_incoming_msg_id is not None:
+    # --- Per-user settings ---
+    async def get_user_setting(self, tg_user_id: int, key: str) -> str | None:
+        async with self.conn.execute(
+            "SELECT value FROM user_settings WHERE tg_user_id = ? AND key = ?", (tg_user_id, key)
+        ) as cur:
+            row = await cur.fetchone()
+            return row[0] if row else None
+
+    async def get_user_int(self, tg_user_id: int, key: str) -> int | None:
+        val = await self.get_user_setting(tg_user_id, key)
+        return int(val) if val is not None else None
+
+    async def set_user_setting(self, tg_user_id: int, key: str, value: str | None) -> None:
+        if value is None:
             await self.conn.execute(
-                "INSERT INTO known_chats (max_chat_id, title, last_incoming_msg_id, updated_at) "
-                "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(max_chat_id) DO UPDATE SET "
-                "title = excluded.title, "
-                "last_incoming_msg_id = excluded.last_incoming_msg_id, "
-                "updated_at = CURRENT_TIMESTAMP",
-                (max_chat_id, title, str(last_incoming_msg_id)),
+                "DELETE FROM user_settings WHERE tg_user_id = ? AND key = ?", (tg_user_id, key)
             )
         else:
             await self.conn.execute(
-                "INSERT INTO known_chats (max_chat_id, title, updated_at) "
-                "VALUES (?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(max_chat_id) DO UPDATE SET "
-                "title = excluded.title, "
-                "updated_at = CURRENT_TIMESTAMP",
-                (max_chat_id, title),
+                "INSERT INTO user_settings (tg_user_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(tg_user_id, key) DO UPDATE SET value = excluded.value",
+                (tg_user_id, key, value),
             )
         await self.conn.commit()
 
-    async def list_known_chats(self, limit: int = 20) -> list[tuple[int, str]]:
+    async def get_all_user_ids_with_phone(self) -> list[tuple[int, str]]:
         async with self.conn.execute(
-            "SELECT max_chat_id, title FROM known_chats ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
+            "SELECT tg_user_id, value FROM user_settings WHERE key = 'max_phone'"
         ) as cur:
-            rows = await cur.fetchall()
-            return [(int(r[0]), str(r[1])) for r in rows]
+            return [(int(r[0]), str(r[1])) for r in await cur.fetchall()]
 
-    async def pop_last_incoming_msg_id(self, max_chat_id: int) -> int | None:
-        async with self.conn.execute(
-            "SELECT last_incoming_msg_id FROM known_chats WHERE max_chat_id = ?",
-            (max_chat_id,),
-        ) as cur:
-            row = await cur.fetchone()
-        if row and row[0]:
-            await self.conn.execute(
-                "UPDATE known_chats SET last_incoming_msg_id = NULL WHERE max_chat_id = ?",
-                (max_chat_id,),
-            )
-            await self.conn.commit()
-            try:
-                return int(row[0])
-            except ValueError:
-                return None
-        return None
-
-    async def set_chat_bot(
-        self, max_chat_id: int, bot_token: str, bot_username: str, owner_tg_id: int
-    ) -> None:
-        await self.conn.execute(
-            "INSERT INTO chat_bots (max_chat_id, bot_token, bot_username, owner_tg_id) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(max_chat_id) DO UPDATE SET "
-            "bot_token = excluded.bot_token, bot_username = excluded.bot_username, owner_tg_id = excluded.owner_tg_id",
-            (max_chat_id, bot_token, bot_username, owner_tg_id),
-        )
-        await self.conn.commit()
-
-    async def get_chat_bot(self, max_chat_id: int) -> dict | None:
-        async with self.conn.execute(
-            "SELECT max_chat_id, bot_token, bot_username, owner_tg_id FROM chat_bots WHERE max_chat_id = ?",
-            (max_chat_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            if not row:
-                return None
-            return {
-                "max_chat_id": int(row[0]),
-                "bot_token": str(row[1]),
-                "bot_username": str(row[2]),
-                "owner_tg_id": int(row[3]),
-            }
-
-    async def delete_chat_bot(self, max_chat_id: int) -> None:
-        await self.conn.execute("DELETE FROM chat_bots WHERE max_chat_id = ?", (max_chat_id,))
-        await self.conn.commit()
-
-    async def list_chat_bots(self) -> list[dict]:
-        async with self.conn.execute(
-            "SELECT max_chat_id, bot_token, bot_username, owner_tg_id FROM chat_bots"
-        ) as cur:
-            rows = await cur.fetchall()
-            return [
-                {
-                    "max_chat_id": int(r[0]),
-                    "bot_token": str(r[1]),
-                    "bot_username": str(r[2]),
-                    "owner_tg_id": int(r[3]),
-                }
-                for r in rows
-            ]
-
+    # --- Allowed users ---
     async def add_allowed_user(self, user_id: int, label: str) -> None:
         await self.conn.execute(
             "INSERT INTO allowed_users (user_id, label) VALUES (?, ?) "
@@ -208,8 +256,7 @@ class Database:
 
     async def list_allowed_users(self) -> list[dict]:
         async with self.conn.execute("SELECT user_id, label FROM allowed_users ORDER BY created_at") as cur:
-            rows = await cur.fetchall()
-            return [{"user_id": int(r[0]), "label": str(r[1])} for r in rows]
+            return [{"user_id": int(r[0]), "label": str(r[1])} for r in await cur.fetchall()]
 
     async def is_user_allowed(self, user_id: int) -> bool:
         owner_id = await self.get_int_setting("owner_id")
@@ -218,34 +265,147 @@ class Database:
         async with self.conn.execute("SELECT 1 FROM allowed_users WHERE user_id = ?", (user_id,)) as cur:
             return (await cur.fetchone()) is not None
 
-    async def get_topic_id(self, max_chat_id: int) -> int | None:
+    # --- Known chats (per user) ---
+    async def upsert_known_chat(
+        self, tg_user_id: int, max_chat_id: int, title: str, last_incoming_msg_id: int | str | None = None
+    ) -> None:
+        if last_incoming_msg_id is not None:
+            await self.conn.execute(
+                "INSERT INTO known_chats (tg_user_id, max_chat_id, title, last_incoming_msg_id, updated_at) "
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(tg_user_id, max_chat_id) DO UPDATE SET "
+                "title = excluded.title, "
+                "last_incoming_msg_id = excluded.last_incoming_msg_id, "
+                "updated_at = CURRENT_TIMESTAMP",
+                (tg_user_id, max_chat_id, title, str(last_incoming_msg_id)),
+            )
+        else:
+            await self.conn.execute(
+                "INSERT INTO known_chats (tg_user_id, max_chat_id, title, updated_at) "
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(tg_user_id, max_chat_id) DO UPDATE SET "
+                "title = excluded.title, "
+                "updated_at = CURRENT_TIMESTAMP",
+                (tg_user_id, max_chat_id, title),
+            )
+        await self.conn.commit()
+
+    async def list_known_chats(self, tg_user_id: int, limit: int = 20) -> list[tuple[int, str]]:
         async with self.conn.execute(
-            "SELECT tg_topic_id FROM chat_topics WHERE max_chat_id = ?", (max_chat_id,)
+            "SELECT max_chat_id, title FROM known_chats WHERE tg_user_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (tg_user_id, limit),
+        ) as cur:
+            return [(int(r[0]), str(r[1])) for r in await cur.fetchall()]
+
+    async def pop_last_incoming_msg_id(self, tg_user_id: int, max_chat_id: int) -> int | None:
+        async with self.conn.execute(
+            "SELECT last_incoming_msg_id FROM known_chats WHERE tg_user_id = ? AND max_chat_id = ?",
+            (tg_user_id, max_chat_id),
         ) as cur:
             row = await cur.fetchone()
-            return int(row[0]) if row else None
+        if row and row[0]:
+            await self.conn.execute(
+                "UPDATE known_chats SET last_incoming_msg_id = NULL WHERE tg_user_id = ? AND max_chat_id = ?",
+                (tg_user_id, max_chat_id),
+            )
+            await self.conn.commit()
+            try:
+                return int(row[0])
+            except ValueError:
+                return None
+        return None
 
-    async def get_max_chat_by_topic(self, tg_topic_id: int) -> int | None:
-        async with self.conn.execute(
-            "SELECT max_chat_id FROM chat_topics WHERE tg_topic_id = ?", (tg_topic_id,)
-        ) as cur:
-            row = await cur.fetchone()
-            return int(row[0]) if row else None
-
-    async def save_topic(self, max_chat_id: int, tg_topic_id: int, title: str) -> None:
+    # --- Dedicated per-chat bots (per user) ---
+    async def set_chat_bot(
+        self, tg_user_id: int, max_chat_id: int, bot_token: str, bot_username: str
+    ) -> None:
         await self.conn.execute(
-            "INSERT INTO chat_topics (max_chat_id, tg_topic_id, title) VALUES (?, ?, ?) "
-            "ON CONFLICT(max_chat_id) DO UPDATE SET tg_topic_id = excluded.tg_topic_id, title = excluded.title",
-            (max_chat_id, tg_topic_id, title),
+            "INSERT INTO chat_bots (tg_user_id, max_chat_id, bot_token, bot_username) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(tg_user_id, max_chat_id) DO UPDATE SET "
+            "bot_token = excluded.bot_token, bot_username = excluded.bot_username",
+            (tg_user_id, max_chat_id, bot_token, bot_username),
         )
         await self.conn.commit()
 
+    async def get_chat_bot(self, tg_user_id: int, max_chat_id: int) -> dict | None:
+        async with self.conn.execute(
+            "SELECT tg_user_id, max_chat_id, bot_token, bot_username FROM chat_bots "
+            "WHERE tg_user_id = ? AND max_chat_id = ?",
+            (tg_user_id, max_chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            return {
+                "tg_user_id": int(row[0]),
+                "max_chat_id": int(row[1]),
+                "bot_token": str(row[2]),
+                "bot_username": str(row[3]),
+            }
+
+    async def delete_chat_bot(self, tg_user_id: int, max_chat_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM chat_bots WHERE tg_user_id = ? AND max_chat_id = ?", (tg_user_id, max_chat_id)
+        )
+        await self.conn.commit()
+
+    async def list_chat_bots(self, tg_user_id: int | None = None) -> list[dict]:
+        if tg_user_id is None:
+            sql = "SELECT tg_user_id, max_chat_id, bot_token, bot_username FROM chat_bots"
+            params: tuple = ()
+        else:
+            sql = "SELECT tg_user_id, max_chat_id, bot_token, bot_username FROM chat_bots WHERE tg_user_id = ?"
+            params = (tg_user_id,)
+        async with self.conn.execute(sql, params) as cur:
+            return [
+                {
+                    "tg_user_id": int(r[0]),
+                    "max_chat_id": int(r[1]),
+                    "bot_token": str(r[2]),
+                    "bot_username": str(r[3]),
+                }
+                for r in await cur.fetchall()
+            ]
+
+    # --- Forum topics (per user) ---
+    async def get_topic_id(self, tg_user_id: int, max_chat_id: int) -> int | None:
+        async with self.conn.execute(
+            "SELECT tg_topic_id FROM chat_topics WHERE tg_user_id = ? AND max_chat_id = ?",
+            (tg_user_id, max_chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
+
+    async def get_max_chat_by_topic(self, tg_user_id: int, tg_topic_id: int) -> int | None:
+        async with self.conn.execute(
+            "SELECT max_chat_id FROM chat_topics WHERE tg_user_id = ? AND tg_topic_id = ?",
+            (tg_user_id, tg_topic_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
+
+    async def save_topic(self, tg_user_id: int, max_chat_id: int, tg_topic_id: int, title: str) -> None:
+        await self.conn.execute(
+            "INSERT INTO chat_topics (tg_user_id, max_chat_id, tg_topic_id, title) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(tg_user_id, max_chat_id) DO UPDATE SET tg_topic_id = excluded.tg_topic_id, title = excluded.title",
+            (tg_user_id, max_chat_id, tg_topic_id, title),
+        )
+        await self.conn.commit()
+
+    # --- Message map ---
     async def save_message_map(
-        self, tg_chat_id: int, tg_msg_id: int, max_chat_id: int, max_msg_id: int | str, bot_id: int = 0
+        self,
+        tg_chat_id: int,
+        tg_msg_id: int,
+        max_chat_id: int,
+        max_msg_id: int | str,
+        bot_id: int = 0,
+        tg_user_id: int = 0,
     ) -> None:
         await self.conn.execute(
-            "INSERT INTO message_map (bot_id, tg_chat_id, tg_msg_id, max_chat_id, max_msg_id) VALUES (?, ?, ?, ?, ?)",
-            (bot_id, tg_chat_id, tg_msg_id, max_chat_id, str(max_msg_id)),
+            "INSERT INTO message_map (tg_user_id, bot_id, tg_chat_id, tg_msg_id, max_chat_id, max_msg_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tg_user_id, bot_id, tg_chat_id, tg_msg_id, max_chat_id, str(max_msg_id)),
         )
         await self.conn.commit()
 
@@ -273,25 +433,12 @@ class Database:
             row = await cur.fetchone()
             return int(row[0]) if row else None
 
-    async def find_any_tg_by_max_msg(
-        self, max_chat_id: int, max_msg_id: int | str
-    ) -> tuple[int, int, int] | None:
-        """Returns (bot_id, tg_chat_id, tg_msg_id) for the given MAX message."""
-        async with self.conn.execute(
-            "SELECT bot_id, tg_chat_id, tg_msg_id FROM message_map WHERE max_chat_id = ? AND max_msg_id = ? "
-            "ORDER BY id DESC LIMIT 1",
-            (max_chat_id, str(max_msg_id)),
-        ) as cur:
-            row = await cur.fetchone()
-            return (int(row[0]), int(row[1]), int(row[2])) if row else None
-
     async def find_all_tg_by_max_msg(
-        self, max_chat_id: int, max_msg_id: int | str
+        self, tg_user_id: int, max_chat_id: int, max_msg_id: int | str
     ) -> list[tuple[int, int, int]]:
-        """Returns all (bot_id, tg_chat_id, tg_msg_id) mapped to the given MAX message."""
         async with self.conn.execute(
-            "SELECT bot_id, tg_chat_id, tg_msg_id FROM message_map WHERE max_chat_id = ? AND max_msg_id = ?",
-            (max_chat_id, str(max_msg_id)),
+            "SELECT bot_id, tg_chat_id, tg_msg_id FROM message_map "
+            "WHERE tg_user_id = ? AND max_chat_id = ? AND max_msg_id = ?",
+            (tg_user_id, max_chat_id, str(max_msg_id)),
         ) as cur:
-            rows = await cur.fetchall()
-            return [(int(r[0]), int(r[1]), int(r[2])) for r in rows]
+            return [(int(r[0]), int(r[1]), int(r[2])) for r in await cur.fetchall()]

@@ -8,7 +8,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from .bot_manager import BotManager
 from .config import load_config
 from .db import Database
-from .max_bridge import MaxBridge
+from .max_bridge import BridgeManager
 from .tg_handlers import build_router
 
 logging.basicConfig(
@@ -34,21 +34,21 @@ async def main() -> None:
     session = AiohttpSession(api=api_server, timeout=1200) if api_server else None
     bot = Bot(token=cfg.telegram_bot_token, session=session)
     bot_manager = BotManager(db=db, main_bot_id=bot.id, api_server=api_server)
-    bridge = MaxBridge(bot=bot, db=db, data_dir=cfg.data_dir, bot_manager=bot_manager)
+    bridge_manager = BridgeManager(bot=bot, db=db, data_dir=cfg.data_dir, bot_manager=bot_manager)
+
+    owner_id = await db.get_int_setting("owner_id")
+    if owner_id:
+        bridge_manager.migrate_legacy_session(owner_id)
+        if cfg.max_phone and not await db.get_user_setting(owner_id, "max_phone"):
+            await db.set_user_setting(owner_id, "max_phone", cfg.max_phone)
+
     dp = Dispatcher()
     dp.include_router(
-        build_router(bot=bot, db=db, bridge=bridge, bot_manager=bot_manager, data_dir=cfg.data_dir)
+        build_router(bot=bot, db=db, bridge_manager=bridge_manager, bot_manager=bot_manager)
     )
 
-    # Start any previously attached per-chat dedicated bots
     await bot_manager.start_all_from_db()
-
-    # Auto-connect if session already exists and phone is known
-    saved_phone = cfg.max_phone or await db.get_setting("max_phone")
-    session_file = cfg.data_dir / "session.db"
-    if saved_phone and session_file.exists():
-        logger.info("Found saved MAX session for %s, auto-connecting...", saved_phone)
-        await bridge.start_client(saved_phone)
+    await bridge_manager.start_all_saved()
 
     try:
         await dp.start_polling(
@@ -57,7 +57,7 @@ async def main() -> None:
         )
     finally:
         await bot_manager.stop_all()
-        await bridge.close()
+        await bridge_manager.close_all()
         await db.close()
         await bot.session.close()
 
