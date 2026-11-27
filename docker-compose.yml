@@ -1,0 +1,44 @@
+services:
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    container_name: telegram-bot-api
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
+      TELEGRAM_LOCAL: "1"
+      TELEGRAM_UID: "1000"
+      TELEGRAM_GID: "1000"
+    volumes:
+      - ./tg-bot-api-data:/var/lib/telegram-bot-api
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  max-tg-bridge:
+    build: .
+    container_name: max-tg-bridge
+    restart: unless-stopped
+    depends_on:
+      - telegram-bot-api
+    env_file:
+      - .env
+    environment:
+      TELEGRAM_API_URL: http://telegram-bot-api:8081
+      TELEGRAM_LOCAL_FILES: "1"
+    volumes:
+      - ./data:/app/data
+      - ./tg-bot-api-data:/var/lib/telegram-bot-api:ro
+    group_add:
+      - "101"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
